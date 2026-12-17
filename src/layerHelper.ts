@@ -292,18 +292,22 @@ export type Xplan2dLayer = WMSLayer & {
   [xplanServiceSymbol]: XplanBoxService;
 };
 
-export async function addPlan2dLayer(
-  app: VcsUiApp,
+/**
+ * Creates the WMS layer of an added plan. The layer is not added to the app.
+ */
+export function createPlan2dLayer(
+  plugin: XplanPlugin,
   plan: Plan,
   service: XplanBoxService,
-  zIndex: number,
-): Promise<void> {
-  const plugin = app.plugins.getByKey(name) as XplanPlugin;
+): Xplan2dLayer {
+  const { config } = plugin;
+  const zIndex =
+    [...config.xplanBoxServices].reverse().indexOf(service) + config.minZIndex;
   const layer = new WMSLayer({
     name: `${plan.getId()}_2d`,
     url: plan[xplanFeatureTypeSymbol].wmsUrl,
     version: '1.3.0',
-    layers: getPlanContentLayerName(plugin.config.xplanBoxVersion),
+    layers: getPlanContentLayerName(config.xplanBoxVersion),
     parameters: {
       TRANSPARENT: 'true',
       FORMAT: 'image/png',
@@ -319,23 +323,22 @@ export async function addPlan2dLayer(
     },
     properties: {
       featureInfo: plan2dFeatureInfoName,
-      title: plan.get(plugin.config.bpPlanListAttribute),
+      title: plan.get(config.bpPlanListAttribute),
     },
     zIndex,
   }) as Xplan2dLayer;
   layer[xplanBPlanSymbol] = plan;
   layer[xplanServiceSymbol] = service;
-  app.layers.add(layer);
-  await layer.activate();
+  return layer;
 }
 
-export function removePlan2dLayer(app: VcsUiApp, plan: Plan): void {
-  const layer = app.layers.getByKey(`${plan.getId()}_2d`);
-  if (layer) {
-    layer.deactivate();
-    app.layers.remove(layer);
-    layer.destroy();
-  }
+/**
+ * Deactivates, removes and destroys the layer.
+ */
+export function removeLayer(app: VcsUiApp, layer: Layer): void {
+  layer.deactivate();
+  app.layers.remove(layer);
+  layer.destroy();
 }
 
 export function isXplan2dLayer(layer: Layer): layer is Xplan2dLayer {
@@ -351,16 +354,21 @@ export type Xplan3dLayer = VectorLayer & {
   [xplanServiceSymbol]: XplanBoxService;
 };
 
-export async function addPlan3dLayer(
+/**
+ * Loads the 3D features (cubes and vegetation) of an added plan and creates a layer for them. The layer is
+ * neither added to the app nor activated. Resolves with undefined, if the plan has no 3D features.
+ */
+export async function createPlan3dLayer(
   app: VcsUiApp,
+  plugin: XplanPlugin,
   plan: Plan,
   service: XplanBoxService,
-): Promise<void> {
+  signal?: AbortSignal,
+): Promise<Xplan3dLayer | undefined> {
   const cesiumMap = app.maps.getByType(CesiumMap.className)[0] as CesiumMap;
   if (!cesiumMap) {
     throw new Error('No CesiumMap available in the application');
   }
-  const plugin = app.plugins.getByKey(name) as XplanPlugin;
 
   const activeTerrainProvider = cesiumMap.getScene()?.globe.terrainProvider;
   if (!activeTerrainProvider) {
@@ -382,6 +390,10 @@ export async function addPlan3dLayer(
     defaultVegetationModelUrl,
     {
       onUnassignedGrundstuecke() {
+        // the plan may have been removed while its cubes were created
+        if (signal?.aborted) {
+          return;
+        }
         app.notifier.add({
           message: 'xplan.administration.error.noBaugebiet',
           type: NotificationType.INFO,
@@ -389,42 +401,35 @@ export async function addPlan3dLayer(
         });
       },
     },
+    signal,
   );
 
-  if (cubes.length || vegetation.length) {
-    const { additionalStyles3d, defaultStyle3d } = plugin.config;
-    const layer = new VectorLayer({
-      projection: mercatorProjection.toJSON(),
-      name: `${plan.getId()}_3d`,
-      style: app.styles.getByKey(defaultStyle3d[service]),
-      properties: {
-        title: plan.get(plugin.config.bpPlanListAttribute),
-        availableStyles: [
-          defaultStyles[service].name,
-          ...predefinedStyles.map((s) => s.name),
-          ...additionalStyles3d,
-        ],
-        featureInfo: plan3dFeatureInfoName,
-      },
-    }) as Xplan3dLayer;
-    layer[xplanBPlanSymbol] = plan;
-    layer[xplanServiceSymbol] = service;
-    app.layers.add(layer);
-    cubes.forEach((f) => {
-      f.set('title', 'xplan.bplans.plan3d');
-    });
-    layer.addFeatures(cubes);
-    layer.addFeatures(vegetation);
+  if (!cubes.length && !vegetation.length) {
+    return undefined;
   }
-}
-
-export function removePlan3dLayer(app: VcsUiApp, plan: Plan): void {
-  const layer = app.layers.getByKey(`${plan.getId()}_3d`);
-  if (layer) {
-    layer.deactivate();
-    app.layers.remove(layer);
-    layer.destroy();
-  }
+  const { additionalStyles3d, defaultStyle3d } = plugin.config;
+  const layer = new VectorLayer({
+    projection: mercatorProjection.toJSON(),
+    name: `${plan.getId()}_3d`,
+    style: app.styles.getByKey(defaultStyle3d[service]),
+    properties: {
+      title: plan.get(plugin.config.bpPlanListAttribute),
+      availableStyles: [
+        defaultStyles[service].name,
+        ...predefinedStyles.map((s) => s.name),
+        ...additionalStyles3d,
+      ],
+      featureInfo: plan3dFeatureInfoName,
+    },
+  }) as Xplan3dLayer;
+  layer[xplanBPlanSymbol] = plan;
+  layer[xplanServiceSymbol] = service;
+  cubes.forEach((f) => {
+    f.set('title', 'xplan.bplans.plan3d');
+  });
+  layer.addFeatures(cubes);
+  layer.addFeatures(vegetation);
+  return layer;
 }
 
 export function isXplan3dLayer(layer: Layer): layer is Xplan3dLayer {

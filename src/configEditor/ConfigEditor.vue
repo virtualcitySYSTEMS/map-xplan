@@ -20,6 +20,7 @@
     DEFAULT_STOREY_ATTRIBUTE_PRIORITY,
     getMergedConfig,
     getMergedServicePaths,
+    PLAN_KEY_ATTRIBUTES,
     TERRAIN_LEVEL_METHOD_VALUES,
   } from '../defaultOptions.js';
   import {
@@ -204,6 +205,23 @@
               id="xplan-editor-listAttribute"
               v-model="localConfig.bpPlanListAttribute"
               :items="Object.values(BPPlanListAttribute)"
+            />
+          </v-col>
+        </v-row>
+        <v-row no-gutters>
+          <v-col>
+            <VcsLabel
+              html-for="xplan-editor-planKeyAttribute"
+              :help-text="$st('xplan.editor.planKeyAttributeHelp')"
+            >
+              {{ $st('xplan.editor.planKeyAttribute') }}
+            </VcsLabel>
+          </v-col>
+          <v-col>
+            <VcsSelect
+              id="xplan-editor-planKeyAttribute"
+              v-model="localConfig.planKeyAttribute"
+              :items="[...PLAN_KEY_ATTRIBUTES]"
             />
           </v-col>
         </v-row>

@@ -34,11 +34,27 @@
     xplanServiceSymbol,
   } from './layerHelper.js';
   import BatchStyleSelector from './BatchStyleSelector.vue';
+  import {
+    isPlanClippingPolygon,
+    markPlanClippingPolygon,
+    removePlanClippingPolygons,
+  } from './collectionManagerHelper.js';
 
   const app = inject<VcsUiApp>('vcsApp')!;
   const plugin = app.plugins.getByKey(name) as XplanPlugin;
+  // captured, since the component is unmounted asynchronously: its listeners may still be called once the plugin is
+  // destroyed, when the getter throws. The destroyed manager has no components left.
+  const { addedPlansCollectionManager } = plugin;
 
   const contentTree = new ContentTreeCollection(app);
+  // This tree is only rendered in the window. ContentTreeCollection would also register a navbar button per subtree
+  // and re-register them on uiConfig changes; the "Content" button belongs to the app's tree, so registering it here
+  // throws and makes the module, whose uiConfig is being parsed, fail to load. Remove once vcmap/ui#849 is resolved.
+  /* eslint-disable no-underscore-dangle, @typescript-eslint/naming-convention -- overrides a private method */
+  (
+    contentTree as unknown as { _createSubtreeActionButton: () => () => void }
+  )._createSubtreeActionButton = () => (): void => {};
+  /* eslint-enable no-underscore-dangle, @typescript-eslint/naming-convention */
 
   const hideBuildingsDestroyCallbacks = new Map<string | number, () => void>();
   const isStyleDialogOpen = ref<XplanBoxService | undefined>();
@@ -56,6 +72,7 @@
         ),
         layerNames,
       });
+      markPlanClippingPolygon(clippingPolygon, plan);
       app.clippingPolygons.add(clippingPolygon);
       clippingPolygon.activate();
     } else if (
@@ -70,43 +87,28 @@
           ),
           layerNames,
         });
+        markPlanClippingPolygon(clippingPolygon, plan);
         app.clippingPolygons.add(clippingPolygon);
         clippingPolygon.activate();
       });
     }
   }
 
-  function removeClippingPolygons(plan: Plan): void {
-    const items = [...app.clippingPolygons].filter((cp) =>
-      cp.name.includes(String(plan.getId()!)),
-    );
-    items.forEach((item) => {
-      app.clippingPolygons.remove(item);
-    });
-  }
-
-  const nodeActions = plugin.addedPlansCollectionManager.componentIds.map(
+  const nodeActions = addedPlansCollectionManager.componentIds.map(
     (service) => ({
       plan3d: reactive<VcsAction>({
         name: 'xplan.bplans.activateAll3d',
         title: 'xplan.bplans.activateAll3d',
         icon: 'mdi-cube-outline',
         active: false,
-        async callback(): Promise<void> {
-          const layers = (
-            [
-              ...plugin.addedPlansCollectionManager.get(service)!.collection,
-            ] as Plan[]
-          ).map((plan) => app.layers.getByKey(`${plan.getId()}_3d`));
-          if (this.active) {
-            layers.forEach((l) => {
-              l?.deactivate();
-            });
-          } else {
-            await Promise.all(
-              layers.filter((l) => !!l).map((l) => l.activate()),
-            );
-          }
+        callback(): void {
+          // routed through the plugin, so plans whose 3D layer is still being created get the activation as well
+          const activate = !this.active;
+          (
+            [...addedPlansCollectionManager.get(service)!.collection] as Plan[]
+          ).forEach((plan) => {
+            plugin.setPlan3dActive(plan, activate);
+          });
         },
       }),
       exportAll3d: reactive<VcsAction>({
@@ -114,9 +116,7 @@
         callback(): void {
           const features: Feature[] = [];
           (
-            [
-              ...plugin.addedPlansCollectionManager.get(service)!.collection,
-            ] as Plan[]
+            [...addedPlansCollectionManager.get(service)!.collection] as Plan[]
           ).forEach((plan) => {
             const layer = app.layers.getByKey(`${plan.getId()}_3d`) as
               | Xplan3dLayer
@@ -147,9 +147,7 @@
         active: false,
         async callback(): Promise<void> {
           const layers = (
-            [
-              ...plugin.addedPlansCollectionManager.get(service)!.collection,
-            ] as Plan[]
+            [...addedPlansCollectionManager.get(service)!.collection] as Plan[]
           ).map((plan) => app.layers.getByKey(`${plan.getId()}_2d`));
           if (this.active) {
             layers.forEach((l) => {
@@ -173,14 +171,14 @@
   );
 
   function updateNodeLayerActions(): void {
-    plugin.addedPlansCollectionManager?.componentIds.forEach((id, index) => {
+    addedPlansCollectionManager.componentIds.forEach((id, index) => {
       const serviceHas3dLayer = [...app.layers].some(
         (l) =>
           xplanServiceSymbol in l &&
           l instanceof VectorLayer &&
           l[xplanServiceSymbol] === id,
       );
-      const collection = plugin.addedPlansCollectionManager.get(id)!
+      const collection = addedPlansCollectionManager.get(id)!
         .collection as unknown as Collection<Plan>;
       nodeActions[index].plan2d.active = [...collection].every(
         (plan) => app.layers.getByKey(`${plan.getId()}_2d`)?.active,
@@ -196,7 +194,7 @@
   }
   updateNodeLayerActions();
 
-  plugin.addedPlansCollectionManager?.componentIds.forEach((id, index) => {
+  addedPlansCollectionManager.componentIds.forEach((id, index) => {
     const nodeItem = new NodeContentTreeItem(
       {
         name: id,
@@ -210,7 +208,7 @@
     nodeItem.addAction({
       name: 'xplan.bplans.removeAll',
       callback(): void {
-        plugin.addedPlansCollectionManager?.get(id)?.collection.clear();
+        addedPlansCollectionManager.get(id)?.collection.clear();
       },
     });
     contentTree.add(nodeItem);
@@ -220,16 +218,17 @@
     action: VcsAction;
     destroy: () => void;
   } {
+    const hasClippingPolygons = (): boolean =>
+      [...app.clippingPolygons].some((cp) => isPlanClippingPolygon(cp, plan));
+
     const action: VcsAction = reactive({
       name: 'xplan.bplans.hideExistingBuildings',
       title: 'xplan.bplans.hideExistingBuildings',
       icon: 'mdi-home-off',
-      active: [...app.clippingPolygons].some((cp) =>
-        cp.name.includes(String(plan.getId()!)),
-      ),
+      active: hasClippingPolygons(),
       callback(): void {
         if (this.active) {
-          removeClippingPolygons(plan);
+          removePlanClippingPolygons(app, plan);
         } else {
           addClippingPolygons(plan);
         }
@@ -237,15 +236,12 @@
     });
     const listeners = [
       app.clippingPolygons.added.addEventListener((polygon) => {
-        if (polygon.name.includes(String(plan.getId()!))) {
+        if (isPlanClippingPolygon(polygon, plan)) {
           action.active = true;
         }
       }),
       app.clippingPolygons.removed.addEventListener(() => {
-        const items = [...app.clippingPolygons].filter((cp) =>
-          cp.name.includes(String(plan.getId()!)),
-        );
-        if (!items.length) {
+        if (!hasClippingPolygons()) {
           action.active = false;
         }
       }),
@@ -308,7 +304,7 @@
     groupItem.addAction({
       name: 'xplan.bplans.removePlan',
       callback(): void {
-        plugin.addedPlansCollectionManager?.get(node)?.collection.remove(plan);
+        addedPlansCollectionManager.get(node)?.collection.remove(plan);
       },
     });
     contentTree.add(groupItem);
@@ -329,8 +325,8 @@
     }
   }
 
-  plugin.addedPlansCollectionManager?.componentIds.forEach((id) => {
-    const collection = plugin.addedPlansCollectionManager?.get(id)?.collection;
+  addedPlansCollectionManager.componentIds.forEach((id) => {
+    const collection = addedPlansCollectionManager.get(id)?.collection;
     if (collection) {
       [...collection].forEach((plan) => {
         addPlanToContentTree(plan as Plan, id);
@@ -343,8 +339,8 @@
   );
 
   const listeners: (() => void)[] = [
-    ...plugin.addedPlansCollectionManager.componentIds.flatMap((service) => {
-      const collection = plugin.addedPlansCollectionManager.get(service)!
+    ...addedPlansCollectionManager.componentIds.flatMap((service) => {
+      const collection = addedPlansCollectionManager.get(service)!
         .collection as unknown as Collection<Plan>;
       return [
         collection.added.addEventListener((plan) => {
@@ -352,8 +348,16 @@
           updateNodeLayerActions();
         }),
         collection.removed.addEventListener((plan) => {
+          // item names are `${node}.${id}` and `${node}.${id}.2d|3d`. Matched exactly, not by prefix, since ids
+          // may contain dots (e.g. removing BP.1 must not remove the items of BP.1.2)
+          const planItemName = `${service}.${plan.getId()}`;
+          const itemNames = new Set([
+            planItemName,
+            `${planItemName}.2d`,
+            `${planItemName}.3d`,
+          ]);
           const items = [...contentTree].filter((item) =>
-            item.name.includes(`${plan.getId()}`),
+            itemNames.has(item.name),
           );
           if (items.length) {
             items.forEach((i) => {
@@ -389,6 +393,8 @@
     hideBuildingsDestroyCallbacks.forEach((value) => {
       value();
     });
+    // removes its uiConfig listeners, which would otherwise outlive the window
+    contentTree.destroy();
   });
 </script>
 

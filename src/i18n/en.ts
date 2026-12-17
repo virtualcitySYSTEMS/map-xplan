@@ -9,6 +9,9 @@ export default {
       services: 'Displayed services',
       servicesPlaceholder: 'Select services',
       listAttribute: 'List attribute',
+      planKeyAttribute: 'Plan key in links',
+      planKeyAttributeHelp:
+        'Attribute that identifies added plans in shared links. xplanMgrPlanId is unique, nummer is also known outside the xPlanBox (e.g. for links from a GIS).',
       filterInitiallyOpen: 'Filter active on startup',
       backend: 'Back end',
       backendVersion: 'Back end version',
@@ -115,6 +118,10 @@ export default {
     administration: {
       error: {
         requestPlans: 'Requesting plans failed.',
+        plansNotFound:
+          'The following plans from the link could not be found: {keys}',
+        plansNotFoundCount:
+          'One plan from the link could not be found. | {count} plans from the link could not be found.',
         unsupportedXplanVersion:
           'Unsupported XPlan version: {xplanVersion}, expected one of {supportedVersions}',
         noBaugebiet:

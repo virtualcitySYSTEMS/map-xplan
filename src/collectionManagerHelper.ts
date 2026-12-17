@@ -1,11 +1,11 @@
 import { reactive, ref, watch } from 'vue';
 import {
-  CesiumMap,
   Collection,
   Extent,
   mercatorProjection,
   vcsLayerName,
   Viewpoint,
+  type ClippingPolygonObject,
   type VectorLayer,
 } from '@vcmap/core';
 import {
@@ -22,17 +22,13 @@ import {
   type VcsUiApp,
 } from '@vcmap/ui';
 import type { Coordinate } from 'ol/coordinate.js';
+import { createEmpty, extend, isEmpty } from 'ol/extent.js';
 import type { MultiPolygon, Polygon } from 'ol/geom.js';
 import type Feature from 'ol/Feature.js';
 import { name } from '../package.json';
 import type { XplanPlugin } from './index.js';
 import { type Plan, type XplanBoxService } from './xplanAPI.js';
-import {
-  addPlan2dLayer,
-  addPlan3dLayer,
-  removePlan2dLayer,
-  removePlan3dLayer,
-} from './layerHelper.js';
+import type { AddedPlanLayers } from './addedPlanLayers.js';
 
 async function handleSelectionChange(
   app: VcsUiApp,
@@ -78,6 +74,31 @@ async function handleSelectionChange(
   }
 }
 
+/**
+ * Zooms the active map to the combined extent of the given features. The geometries are expected in mercator.
+ */
+export async function zoomToFeatures(
+  app: VcsUiApp,
+  features: (Feature | undefined)[],
+): Promise<void> {
+  const coordinates = createEmpty();
+  features.forEach((feature) => {
+    const geom = feature?.getGeometry();
+    if (geom) {
+      extend(coordinates, geom.getExtent());
+    }
+  });
+  if (isEmpty(coordinates)) {
+    return;
+  }
+  const vp = Viewpoint.createViewpointFromExtent(
+    new Extent({ coordinates, projection: mercatorProjection }),
+  );
+  if (vp) {
+    await app.maps.activeMap?.gotoViewpoint(vp);
+  }
+}
+
 function createZoomToSelectionAction(
   app: VcsUiApp,
   collectionComponent: CollectionComponentClass,
@@ -85,30 +106,15 @@ function createZoomToSelectionAction(
   const action: VcsAction = reactive({
     name: 'xplan.bplans.zoomToSelection',
     async callback(): Promise<void> {
-      const selected = collectionComponent.selection.value;
-      if (selected.length === 0) {
-        return;
-      }
-      const coordinates = [Infinity, Infinity, -Infinity, -Infinity];
-      selected.forEach((item) => {
-        const feature = collectionComponent.collection.getByKey(
-          item.name,
-        ) as Feature;
-        const geom = feature?.getGeometry();
-        if (geom) {
-          const [x1, y1, x2, y2] = geom.getExtent();
-          coordinates[0] = Math.min(coordinates[0], x1);
-          coordinates[1] = Math.min(coordinates[1], y1);
-          coordinates[2] = Math.max(coordinates[2], x2);
-          coordinates[3] = Math.max(coordinates[3], y2);
-        }
-      });
-      const vp = Viewpoint.createViewpointFromExtent(
-        new Extent({ coordinates, projection: mercatorProjection }),
+      await zoomToFeatures(
+        app,
+        collectionComponent.selection.value.map(
+          (item) =>
+            collectionComponent.collection.getByKey(item.name) as
+              | Feature
+              | undefined,
+        ),
       );
-      if (vp) {
-        await app.maps.activeMap?.gotoViewpoint(vp);
-      }
     },
   });
 
@@ -423,68 +429,85 @@ export function createOverviewCollectionManager(
   return overviewManager;
 }
 
+const planClippingPolygonSymbol = Symbol('XplanPlanClippingPolygon');
+
+type PlanClippingPolygon = ClippingPolygonObject & {
+  [planClippingPolygonSymbol]?: string;
+};
+
+/**
+ * Marks the clipping polygon as one of the plan, as added by the 'hide existing buildings' action. The plan is not
+ * derived from the name, since plan ids may contain the separator of the names (e.g. BP_1_2 and polygon 2 of BP_1).
+ * Only the id is stored, not the service, since plan ids are unique across services (see XPLAN_BOX_SERVICES).
+ */
+export function markPlanClippingPolygon(
+  clippingPolygon: ClippingPolygonObject,
+  plan: Plan,
+): void {
+  (clippingPolygon as PlanClippingPolygon)[planClippingPolygonSymbol] = String(
+    plan.getId(),
+  );
+}
+
+/**
+ * Whether the clipping polygon belongs to the plan, see markPlanClippingPolygon.
+ */
+export function isPlanClippingPolygon(
+  clippingPolygon: ClippingPolygonObject,
+  plan: Plan,
+): boolean {
+  return (
+    (clippingPolygon as PlanClippingPolygon)[planClippingPolygonSymbol] ===
+    String(plan.getId())
+  );
+}
+
+/**
+ * Removes the clipping polygons of the plan, which are added by the 'hide existing buildings' action.
+ */
+export function removePlanClippingPolygons(app: VcsUiApp, plan: Plan): void {
+  const items = [...app.clippingPolygons].filter((cp) =>
+    isPlanClippingPolygon(cp, plan),
+  );
+  items.forEach((item) => {
+    app.clippingPolygons.remove(item);
+  });
+}
+
+/**
+ * Creates the collection manager of the added plans. The layers of added plans are delegated to the addedPlanLayers.
+ */
 export function createAddedPlansCollectionManager(
   app: VcsUiApp,
   plugin: XplanPlugin,
+  addedPlanLayers: AddedPlanLayers,
 ): CollectionManager {
   const addedPlansManager = createBPlanCollectionManager(plugin);
-
-  const defered3dLayers = new Map<Plan, () => Promise<void>>();
-  const listeners: (() => void)[] = [
-    app.maps.mapActivated.addEventListener(async (map) => {
-      if (map instanceof CesiumMap) {
-        await Promise.allSettled(
-          defered3dLayers.entries().map(async ([plan, cb]) => {
-            defered3dLayers.delete(plan);
-            await cb();
-          }),
-        );
-      }
-    }),
-  ];
+  const listeners: (() => void)[] = [];
 
   (addedPlansManager.componentIds as XplanBoxService[]).forEach((id) => {
     const { collection } = addedPlansManager.get(id)!;
-    const added = collection.added.addEventListener(async (plan) => {
-      const zIndex = [...plugin.config.xplanBoxServices].reverse().indexOf(id);
-      await addPlan2dLayer(
-        app,
-        plan as Plan,
-        id,
-        zIndex + plugin.config.minZIndex,
-      );
-      if (app.maps.activeMap instanceof CesiumMap) {
-        await addPlan3dLayer(app, plan as Plan, id);
-      } else {
-        defered3dLayers.set(plan as Plan, async () => {
-          await addPlan3dLayer(app, plan as Plan, id);
-        });
-      }
+    const added = collection.added.addEventListener((plan) => {
+      addedPlanLayers.add(plan as Plan, id);
     });
     const removed = collection.removed.addEventListener((plan) => {
-      removePlan2dLayer(app, plan as Plan);
-      if (defered3dLayers.has(plan as Plan)) {
-        defered3dLayers.delete(plan as Plan);
-      } else {
-        removePlan3dLayer(app, plan as Plan);
-      }
-      const items = [...app.clippingPolygons].filter((cp) =>
-        cp.name.includes(String((plan as Plan).getId())),
-      );
-      items.forEach((item) => {
-        app.clippingPolygons.remove(item);
-      });
+      addedPlanLayers.remove(plan as Plan);
+      removePlanClippingPolygons(app, plan as Plan);
     });
     listeners.push(added, removed);
   });
 
   const originalDestroy = addedPlansManager.destroy.bind(addedPlansManager);
   addedPlansManager.destroy = function destroy(): void {
+    // destroying the collections does not raise their removed events, so they are cleared first: this cleans up the
+    // plans the same way as removing them
+    addedPlansManager.componentIds.forEach((id) => {
+      addedPlansManager.get(id)!.collection.clear();
+    });
     originalDestroy();
     listeners.forEach((l) => {
       l();
     });
-    defered3dLayers.clear();
   };
 
   return addedPlansManager;

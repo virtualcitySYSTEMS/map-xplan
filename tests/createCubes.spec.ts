@@ -171,6 +171,7 @@ describe('creating cubes', () => {
     plan = new Feature({}) as Plan;
     plan[xplanFeatureTypeSymbol] = {
       type: 'BP_Plan',
+      service: 'current',
       wmsUrl: '',
       xplanVersion: '5.4',
       getByIdUrl: 'http://localhost/xplan.xml',
@@ -179,6 +180,24 @@ describe('creating cubes', () => {
 
   afterEach(() => {
     delete (Cartographic.prototype as { height?: number }).height;
+  });
+
+  describe('loading a plan, which the server fails to return', () => {
+    afterEach(() => {
+      nock.cleanAll();
+    });
+
+    it('should reject, so the 3D layer creation is retried', async () => {
+      nock('http://localhost').get('/xplan.xml').reply(503, 'unavailable');
+      await expect(
+        load3dFeatures(
+          plan,
+          undefined as unknown as CesiumTerrainProvider,
+          projection,
+          getDefaultCubeCreationOptions(),
+        ),
+      ).rejects.toThrow('503');
+    });
   });
 
   describe('splitting of UGFs', () => {

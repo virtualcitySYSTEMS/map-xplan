@@ -1,4 +1,5 @@
 import {
+  alreadyTransformedToMercator,
   enforceEndingVertex,
   Extent,
   type ExtentOptions,
@@ -34,6 +35,7 @@ import type {
   CubeCreationOptions,
   Gegenstand,
   PlanArt,
+  PlanKeyAttribute,
   VegetationCreationOptions,
   XpRechtsstand,
 } from './defaultOptions';
@@ -51,6 +53,13 @@ export const SUPPORTED_XPLAN_VERSIONS = ['5.2', '5.3', '5.4', '6.0'] as const;
 
 export type XplanVersion = (typeof SUPPORTED_XPLAN_VERSIONS)[number];
 
+/**
+ * The services of the xPlanBox. A plan id is assumed to be unique across all services: a plan is moved between the
+ * services (e.g. from current to archive) and does not exist in two of them at the same time. Several places therefore
+ * identify a plan by its id alone, without its service, e.g. the service lookup in the context menu, the layer names
+ * (`${id}_2d` / `${id}_3d`), the clipping polygons of the 'hide existing buildings' action and its destroy callbacks.
+ * The same id in two services is not an expected case and is not handled.
+ */
 export const XPLAN_BOX_SERVICES = ['pre', 'current', 'archive'] as const;
 
 export type XplanBoxService = (typeof XPLAN_BOX_SERVICES)[number];
@@ -71,6 +80,8 @@ export type XplanBoxServicePaths = {
 
 export type PlanAPI = {
   type: (typeof FEATURE_TYPE)[3];
+  /** the service the plan was fetched from */
+  service: XplanBoxService;
   xplanVersion: (typeof SUPPORTED_XPLAN_VERSIONS)[number];
   getByIdUrl: string;
   wmsUrl: string;
@@ -87,6 +98,8 @@ export type PlanQuery = {
   gemeinde?: string;
   // fuzzy
   name?: string;
+  // exact, see getPlanKey
+  keys?: { attribute: PlanKeyAttribute; values: string[] };
   // prefix
   number?: string;
   // exact
@@ -159,6 +172,40 @@ function getGeojsonFormat(): GeoJSONFormat {
   return geojsonFormat;
 }
 
+/**
+ * Normalizes a plan key value: trimmed non-empty strings and finite numbers (e.g. numeric keys of the xPlanBox, which
+ * may also be written as numbers in a handwritten URL) are keys. Returns undefined otherwise.
+ */
+export function toPlanKey(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return value.trim();
+  }
+  return undefined;
+}
+
+/**
+ * Returns the key of the plan, which identifies it within its service, e.g. in the plugin state: the value of the given
+ * attribute (see PlanKeyAttribute). Plans can be queried by their keys, see PlanQuery.keys. Returns undefined, if the
+ * plan has no value for the attribute.
+ */
+export function getPlanKey(
+  plan: Plan,
+  attribute: PlanKeyAttribute,
+): string | undefined {
+  return toPlanKey(plan.get(attribute));
+}
+
+/**
+ * Matches any of the given values (OR of equalTo comparisons). values must not be empty.
+ */
+function anyEqualTo(property: string, values: string[]): Filter {
+  const comparisons = values.map((value) => equalTo(property, value));
+  return comparisons.length > 1 ? or(...comparisons) : comparisons[0];
+}
+
 function createFilter(query: PlanQuery): Filter | undefined {
   const filters: Filter[] = [];
   if (query.gemeinde) {
@@ -186,6 +233,11 @@ function createFilter(query: PlanQuery): Filter | undefined {
       ),
     );
   }
+  if (query.keys?.values.length) {
+    filters.push(
+      anyEqualTo(`xplan:${query.keys.attribute}`, query.keys.values),
+    );
+  }
   if (query.bbox) {
     const bboxExtent = new Extent(query.bbox);
     filters.push(
@@ -208,25 +260,11 @@ function createFilter(query: PlanQuery): Filter | undefined {
       ),
     );
   }
-  if (query.rechtsstand && query.rechtsstand.length > 0) {
-    const rechtsstandComparisons = query.rechtsstand.map((rechtsstand) =>
-      equalTo('xplan:rechtsstand', rechtsstand),
-    );
-    filters.push(
-      rechtsstandComparisons.length > 1
-        ? or(...rechtsstandComparisons)
-        : rechtsstandComparisons[0],
-    );
+  if (query.rechtsstand?.length) {
+    filters.push(anyEqualTo('xplan:rechtsstand', query.rechtsstand));
   }
-  if (query.planArt && query.planArt.length > 0) {
-    const planArtComparisons = query.planArt.map((planArt) =>
-      equalTo('xplan:planArt', planArt),
-    );
-    filters.push(
-      planArtComparisons.length > 1
-        ? or(...planArtComparisons)
-        : planArtComparisons[0],
-    );
+  if (query.planArt?.length) {
+    filters.push(anyEqualTo('xplan:planArt', query.planArt));
   }
   if (query.inkrafttretensDatum) {
     filters.push(
@@ -415,15 +453,23 @@ export async function getHits(
   throw new Error('Failed to parse numberOfFeatures from response');
 }
 
+export type PlanFeatureHooks = {
+  onUnsupportedXplanVersion?: (plan: Plan) => void;
+  onErrorReadingFeatures?: () => void;
+};
+
+/**
+ * Fetches the plans matching the query. The returned plan geometries are transformed from the
+ * dataProjection to mercator and marked as such, so layers will not transform them again.
+ */
 export async function getPlanFeatures(
   xplanBoxUrl: string,
   paths: XplanBoxServicePaths,
   service: XplanBoxService,
   query: PlanQuery,
-  hooks?: {
-    onUnsupportedXplanVersion?: (plan: Plan) => void;
-    onErrorReadingFeatures?: () => void;
-  },
+  dataProjection: Projection,
+  hooks?: PlanFeatureHooks,
+  signal?: AbortSignal,
 ): Promise<Plan[]> {
   const serverUrl = getSynwfsUrl(xplanBoxUrl, paths, service);
   const getFeature = createGetFeaturesRequest(query);
@@ -434,6 +480,7 @@ export async function getPlanFeatures(
       'Content-Type': 'application/xml',
     },
     body: getFeature,
+    signal,
   });
   if (!response.ok) {
     throw new Error(`Failed to fetch plan features: ${response.statusText}`);
@@ -476,8 +523,13 @@ export async function getPlanFeatures(
           return undefined;
         }
 
+        const geometry = plan.getGeometry()!;
+        geometry.transform(dataProjection.proj, mercatorProjection.proj);
+        geometry[alreadyTransformedToMercator] = true;
+
         plan[xplanFeatureTypeSymbol] = {
           type: 'BP_Plan',
+          service,
           xplanVersion,
           getByIdUrl: getPlanUrl(
             xplanBoxUrl,
@@ -748,6 +800,7 @@ export async function load3dFeatures(
   vegetationOptions?: VegetationCreationOptions[],
   defaultVegetationModelUrl?: string,
   hooks?: { onUnassignedGrundstuecke?: () => void },
+  signal?: AbortSignal,
 ): Promise<{
   cubes: Feature<Polygon | MultiPolygon>[];
   vegetation: Feature<Point>[];
@@ -756,9 +809,17 @@ export async function load3dFeatures(
     cubes: Feature<Polygon | MultiPolygon>[];
     vegetation: Feature<Point>[];
   } = { cubes: [], vegetation: [] };
-  const planXMLString = await (
-    await fetch(plan[xplanFeatureTypeSymbol].getByIdUrl)
-  ).text();
+  const response = await fetch(plan[xplanFeatureTypeSymbol].getByIdUrl, {
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(
+      `Failed to load the plan ${plan.getId()}: ${response.status} ${response.statusText}`,
+    );
+  }
+  const planXMLString = await response.text();
+  // the cube creation samples the terrain, which cannot be aborted
+  signal?.throwIfAborted();
   const planXML = new DOMParser().parseFromString(
     planXMLString,
     'application/xml',

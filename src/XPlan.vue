@@ -1,5 +1,5 @@
 <script setup lang="ts">
-  import { inject, onMounted, onUnmounted, watch } from 'vue';
+  import { inject, onUnmounted, watch } from 'vue';
   import {
     VSheet,
     VTabs,
@@ -28,31 +28,27 @@
     });
   }
 
-  onMounted(() => {
-    if (plugin.currentTab.value === 'overview') {
-      plugin.planLayers.forEach((l) => {
-        l.visibility = true;
+  // immediate, so the layers also match a tab restored from the plugin state (e.g. via URL)
+  watch(
+    plugin.currentTab,
+    (tab) => {
+      const isOverview = tab === 'overview';
+      plugin.planLayers.forEach((layer) => {
+        layer.visibility = isOverview;
       });
-      updateStyle(true);
-    }
-  });
-
-  watch(plugin.currentTab, () => {
-    plugin.planLayers.forEach((layer) => {
-      if (plugin.currentTab.value === 'added') {
-        layer.visibility = false;
-        if (app.windowManager.has(bplanFilterWindowId)) {
-          app.windowManager.remove(bplanFilterWindowId);
-        }
-        updateStyle(false);
-      } else {
-        layer.visibility = true;
-        updateStyle(true);
+      updateStyle(isOverview);
+      if (!isOverview && app.windowManager.has(bplanFilterWindowId)) {
+        app.windowManager.remove(bplanFilterWindowId);
       }
-    });
-  });
+    },
+    { immediate: true },
+  );
 
   onUnmounted(() => {
+    // the window is unmounted asynchronously, so the plugin may be destroyed already, which removes its plan layers
+    if (plugin.planLayers.length === 0) {
+      return;
+    }
     plugin.planLayers.forEach((l) => {
       l.visibility = false;
     });

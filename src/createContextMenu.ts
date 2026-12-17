@@ -11,6 +11,7 @@ import {
   isXplan2dLayer,
   isXplan3dLayer,
   xplanBPlanSymbol,
+  xplanServiceSymbol,
 } from './layerHelper.js';
 
 export default function createContextMenu(
@@ -25,9 +26,11 @@ export default function createContextMenu(
     }
 
     let plan: Plan | undefined;
+    let service: XplanBoxService | undefined;
     const isPlan = xplanFeatureTypeSymbol in event.feature;
     if (isPlan) {
       plan = event.feature as Plan;
+      service = plan[xplanFeatureTypeSymbol].service;
     } else {
       const layer = app.layers.getByKey(
         event.feature?.[vcsLayerName] ||
@@ -35,22 +38,26 @@ export default function createContextMenu(
       );
       if (layer && (isXplan2dLayer(layer) || isXplan3dLayer(layer))) {
         plan = layer[xplanBPlanSymbol];
+        service = layer[xplanServiceSymbol];
       }
     }
 
-    if (plan) {
-      const service = plugin.overviewCollectionManager?.componentIds.find(
-        (id) => plugin.overviewCollectionManager.get(id)!.collection.has(plan),
-      ) as XplanBoxService;
+    if (plan && service) {
+      // plans are compared by id, since a plan restored from the plugin state is a different instance than the plan
+      // with the same id in the overview
+      const planId = plan.getId();
       const addedPlansCollection =
         plugin.addedPlansCollectionManager?.get(service)?.collection;
-      if (addedPlansCollection?.has(plan)) {
+      if (addedPlansCollection?.hasKey(planId)) {
         entries.push({
           name: 'xplan.bplans.removePlan',
           title: 'xplan.bplans.removePlan',
           icon: 'mdi-map-check-outline',
           callback(): void {
-            addedPlansCollection?.remove(plan);
+            const addedPlan = addedPlansCollection.getByKey(planId);
+            if (addedPlan) {
+              addedPlansCollection.remove(addedPlan);
+            }
           },
         });
       } else if (addedPlansCollection) {

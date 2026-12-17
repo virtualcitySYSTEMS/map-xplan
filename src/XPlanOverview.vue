@@ -77,13 +77,15 @@
     }, FILTER_DEBOUNCE);
   }
 
-  plugin.overviewFilterChanged.addEventListener((query) => {
-    if (filterAction.active && search.value !== query[searchKey]) {
-      search.value = query[searchKey];
-    }
-  });
+  const removeFilterChangedListener =
+    plugin.overviewFilterChanged.addEventListener((query) => {
+      if (filterAction.active && search.value !== query[searchKey]) {
+        search.value = query[searchKey];
+      }
+    });
 
   onUnmounted(() => {
+    removeFilterChangedListener();
     filterWindowListener.forEach((l) => {
       l();
     });

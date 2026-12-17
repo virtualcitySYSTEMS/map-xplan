@@ -49,9 +49,17 @@ export function getFilterWindowComponent(
   };
 }
 
-export function createNavbarButton(app: VcsUiApp): () => void {
+export function createNavbarButton(app: VcsUiApp): {
+  /** opens the xplan window, loading the overview on first open */
+  open: () => Promise<void>;
+  destroy: () => void;
+} {
   const { windowManager } = app;
   const plugin = app.plugins.getByKey(name) as XplanPlugin;
+
+  let destroyed = false;
+  /** the running open, so concurrent opens (e.g. a click while restoring the state) share it */
+  let opening: Promise<void> | undefined;
 
   const action: VcsAction = reactive({
     name: 'xplan.bplans.windowTitle',
@@ -61,21 +69,45 @@ export function createNavbarButton(app: VcsUiApp): () => void {
     async callback(): Promise<void> {
       if (this.active) {
         windowManager.remove(xplanWindowId);
-      } else {
-        const isFirstOpen = !plugin.getOverviewFilter();
-        if (isFirstOpen) {
-          this.icon = '$vcsProgress';
-          await plugin.setOverviewFilter(getEmptyFilter(plugin.config));
-          this.icon = xplanIcon;
-        }
-        const windowComponent = getXPlanWindowComponent(app);
-        windowManager.add(windowComponent, name);
-        if (isFirstOpen) {
-          app.windowManager.add(getFilterWindowComponent(app), name);
-        }
+        return;
       }
+      // eslint-disable-next-line @typescript-eslint/no-use-before-define
+      await open();
     },
   });
+
+  async function openWindow(): Promise<void> {
+    const isFirstOpen = !plugin.getOverviewFilter();
+    if (isFirstOpen) {
+      action.icon = '$vcsProgress';
+      try {
+        await plugin.setOverviewFilter(getEmptyFilter(plugin.config));
+      } finally {
+        action.icon = xplanIcon;
+      }
+    }
+    if (destroyed || windowManager.has(xplanWindowId)) {
+      return;
+    }
+    windowManager.add(getXPlanWindowComponent(app), name);
+    if (
+      isFirstOpen &&
+      plugin.config.filterInitiallyOpen &&
+      plugin.currentTab.value === 'overview'
+    ) {
+      windowManager.add(getFilterWindowComponent(app), name);
+    }
+  }
+
+  function open(): Promise<void> {
+    if (action.active) {
+      return Promise.resolve();
+    }
+    opening ??= openWindow().finally(() => {
+      opening = undefined;
+    });
+    return opening;
+  }
 
   const listeners = [
     app.windowManager.removed.addEventListener(({ id }) => {
@@ -98,11 +130,15 @@ export function createNavbarButton(app: VcsUiApp): () => void {
     ButtonLocation.TOOL,
   );
 
-  return () => {
-    listeners.forEach((cb) => {
-      cb();
-    });
-    app.navbarManager.remove(button.id);
-    app.windowManager.remove(xplanWindowId);
+  return {
+    open,
+    destroy(): void {
+      destroyed = true;
+      listeners.forEach((cb) => {
+        cb();
+      });
+      app.navbarManager.remove(button.id);
+      app.windowManager.remove(xplanWindowId);
+    },
   };
 }

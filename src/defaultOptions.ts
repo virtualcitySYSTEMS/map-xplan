@@ -1,4 +1,5 @@
 import type { ProjectionOptions } from '@vcmap/core';
+import { is, ofLiteralType } from '@vcsuite/check';
 import type {
   PlanQuery,
   XplanBoxService,
@@ -9,6 +10,9 @@ import { defaultStyles } from './cubeStyles.js';
 
 export const xplanWindowId = 'xplan-window-id';
 export const bplanFilterWindowId = 'xplan-filter-window-id';
+
+export const XPLAN_TABS = ['overview', 'added'] as const;
+export type XplanTab = (typeof XPLAN_TABS)[number];
 
 export const RECHTSSTAND_VALUES = [
   '1000',
@@ -253,6 +257,16 @@ export function getDefaultCubeCreationOptions(): CubeCreationOptions {
   };
 }
 
+/**
+ * Attributes of the synthesized plan, which can be used as the key of a plan in the plugin state (e.g. the URL):
+ * - xplanMgrPlanId: the id of the plan in the XPlanManager. Unique within an xPlanBox, but changes if a plan is imported
+ *   again.
+ * - nummer: the plan number. Known outside the xPlanBox (e.g. in a GIS linking to the map), but not guaranteed to be
+ *   unique: all plans of a number are restored.
+ */
+export const PLAN_KEY_ATTRIBUTES = ['xplanMgrPlanId', 'nummer'] as const;
+export type PlanKeyAttribute = (typeof PLAN_KEY_ATTRIBUTES)[number];
+
 export enum BPPlanListAttribute {
   NAME = 'name',
   NUMMER = 'nummer',
@@ -290,6 +304,7 @@ export type Style3dOptions = Record<XplanBoxService, string>;
 export type XplanConfig = {
   projection: ProjectionOptions;
   bpPlanListAttribute: BPPlanListAttribute;
+  planKeyAttribute: PlanKeyAttribute;
   additionalStyles3d: string[];
   defaultStyle3d: Style3dOptions;
   xplanBoxUrl: string;
@@ -309,6 +324,7 @@ export default function getDefaultOptions(): XplanConfig {
       proj4: '+proj=utm +zone=32 +ellps=GRS80 +units=m +no_defs',
     },
     bpPlanListAttribute: BPPlanListAttribute.NAME,
+    planKeyAttribute: 'xplanMgrPlanId',
     xplanBoxUrl: '',
     xplanBoxVersion: 7,
     xplanBoxServicePaths: { ...DEFAULT_XPLAN_BOX_SERVICE_PATHS },
@@ -345,6 +361,12 @@ export function getMergedConfig(config: XplanConfig): XplanConfig {
       ...config.cubeCreationOptions,
     },
     xplanBoxServicePaths: getMergedServicePaths(config.xplanBoxServicePaths),
+    planKeyAttribute: is(
+      config.planKeyAttribute,
+      ofLiteralType(PLAN_KEY_ATTRIBUTES),
+    )
+      ? config.planKeyAttribute
+      : defaultConfig.planKeyAttribute,
   };
 }
 
